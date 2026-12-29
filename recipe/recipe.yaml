@@ -76,23 +76,27 @@ tests:
           then:
             - bin/libsbcl.dll
             - lib/libsbcl.lib
-        - lib/sbcl/contrib/{asdf,uiop}.fasl
-        - lib/sbcl/contrib/sb-{aclrepl,bsd-sockets,capstone,cltl2,concurrency,cover}.{asd,fasl}
-        - lib/sbcl/contrib/sb-{executable,gmp,grovel,introspect,manual,md5,mpfr}.{asd,fasl}
-        - lib/sbcl/contrib/sb-{posix,queue,rotate-byte,rt,simd,simple-streams,sprof}.{asd,fasl}
+        - lib/sbcl/contrib/asdf.fasl
+        - lib/sbcl/contrib/uiop.fasl
+        - lib/sbcl/contrib/sb-*.*
         - lib/sbcl/sbcl.core
         - lib/sbcl/sbcl.mk
         - lib/sbcl/sbclrc
         - lib/sbcl/sbclrc.d/00-README.lisp
-        - share/doc/sbcl/{BUGS,COPYING,CREDITS,NEWS}
+        - share/doc/sbcl/BUGS
+        - share/doc/sbcl/COPYING
+        - share/doc/sbcl/CREDITS
+        - share/doc/sbcl/NEWS
         - share/man/man1/sbcl.1
-        - etc/conda/test-files/${{ name }}/**
+        - etc/conda/test-files/${{ name }}/*
         - if: linux
           then:
-            - lib/sbcl/contrib/sb-perf.{asd,fasl}
+            - lib/sbcl/contrib/sb-perf.asd
+            - lib/sbcl/contrib/sb-perf.fasl
         - if: x86_64
           then:
-            - lib/sbcl/contrib/sb-simd.{asd,fasl}
+            - lib/sbcl/contrib/sb-simd.asd
+            - lib/sbcl/contrib/sb-simd.fasl
 
   - script:
       - sbcl --version
