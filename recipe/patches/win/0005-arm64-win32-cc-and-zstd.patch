@@ -1,0 +1,216 @@
+--- src/runtime/Config.arm64-win32
++++ src/runtime/Config.arm64-win32
+@@ -19,16 +19,14 @@
+   USE_LIBSBCL = -Wl,--whole-archive libsbcl.a -Wl,--no-whole-archive
+ endif
+ 
+-LINKFLAGS = -Wl,-export-all-symbols
+-LIBSBCL += mswin64.def mswin.def
+-USE_LIBSBCL += -Wl,mswin64.def -Wl,mswin.def
+-SOFLAGS += -Wl,-export-all-symbols -Wl,mswin64.def -Wl,mswin.def
++LINKFLAGS = -Wl,--export-all-symbols
++SOFLAGS += -Wl,--export-all-symbols
+ 
+ __LDFLAGS__ =
+ 
+ OS_LIBS = -l ws2_32 -ladvapi32
+ ifdef LISP_FEATURE_SB_CORE_COMPRESSION
+-  OS_LIBS += -lzstd
++  OS_LIBS += -L"${PREFIX}/Library/lib" -lzstd
+ endif
+ ifdef LISP_FEATURE_SB_FUTEX
+   OS_LIBS += -lSynchronization
+@@ -48,8 +46,9 @@
+        -D__W32API_USE_DLLIMPORT__ \
+        -std=gnu99
+ 
+-CC = clang
++CPPFLAGS += -I"${PREFIX}/Library/include"
+ 
+-ifeq ($(shell $(LD) --disable-dynamicbase 2>&1 | grep disable-dynamicbase),)
+-LINKFLAGS += -Wl,--disable-dynamicbase
++# CC is "default" normally and "undefined" under make -R.
++ifneq ($(filter default undefined,$(origin CC)),)
++CC = clang
+ endif
+--- src/runtime/win32-os.c
++++ src/runtime/win32-os.c
+@@ -117,8 +117,12 @@
+ #ifndef LISP_FEATURE_64_BIT
+     // 32-bit: reserve and commit safepoint page.
+     // 64-bit x86-64: allocated as part of static space (extra_above in x86-64-arch.c).
+-    gc_assert(VirtualAlloc(GC_SAFEPOINT_PAGE_ADDR, BACKEND_PAGE_BYTES,
+-                           MEM_RESERVE|MEM_COMMIT, PAGE_READWRITE));
++    // The call must run even when gc_assert is compiled out (NDEBUG).
++    void* safepoint_page = VirtualAlloc(GC_SAFEPOINT_PAGE_ADDR, BACKEND_PAGE_BYTES,
++                                        MEM_RESERVE|MEM_COMMIT, PAGE_READWRITE);
++    if (!safepoint_page)
++        lose("alloc_gc_page: VirtualAlloc failed: lasterror=%lu",
++             (unsigned long)GetLastError());
+ #endif
+ }
+ 
+@@ -147,8 +151,11 @@
+ {
+ #if defined(LISP_FEATURE_SB_SAFEPOINT)
+     DWORD oldProt;
+-    gc_assert(VirtualProtect((void*) GC_SAFEPOINT_PAGE_ADDR, BACKEND_PAGE_BYTES,
+-                             PAGE_READWRITE, &oldProt));
++    BOOL ok = VirtualProtect((void*) GC_SAFEPOINT_PAGE_ADDR, BACKEND_PAGE_BYTES,
++                             PAGE_READWRITE, &oldProt);
++    if (!ok)
++        lose("map_gc_page: VirtualProtect failed: lasterror=%lu",
++             (unsigned long)GetLastError());
+ #endif
+ }
+ 
+@@ -156,8 +163,11 @@
+ {
+ #if defined(LISP_FEATURE_SB_SAFEPOINT)
+     DWORD oldProt;
+-    gc_assert(VirtualProtect((void*) GC_SAFEPOINT_PAGE_ADDR, BACKEND_PAGE_BYTES,
+-                             PAGE_NOACCESS, &oldProt));
++    BOOL ok = VirtualProtect((void*) GC_SAFEPOINT_PAGE_ADDR, BACKEND_PAGE_BYTES,
++                             PAGE_NOACCESS, &oldProt);
++    if (!ok)
++        lose("unmap_gc_page: VirtualProtect failed: lasterror=%lu",
++             (unsigned long)GetLastError());
+ #endif
+ }
+ 
+@@ -680,7 +690,10 @@
+ {
+     if (len) {
+         gc_assert(addr);
+-        gc_assert(VirtualAlloc(addr, len, MEM_COMMIT, PAGE_EXECUTE_READWRITE));
++        // Commit unconditionally: gc_assert expands to nothing under NDEBUG.
++        if (!VirtualAlloc(addr, len, MEM_COMMIT, PAGE_EXECUTE_READWRITE))
++            lose("os_commit_memory: VirtualAlloc(MEM_COMMIT) failed: addr=%p len=%llu lasterror=%lu",
++                 (void*)addr, (unsigned long long)len, (unsigned long)GetLastError());
+     }
+ }
+ 
+@@ -697,6 +710,31 @@
+  * but I'll leave it to someone who actually cares.
+  */
+ 
++/* Print the VirtualQuery result for ADDR; fields shown depend on State,
++ * because the other fields are undefined for free regions. */
++static void load_core_bytes_query(os_vm_address_t addr)
++{
++    MEMORY_BASIC_INFORMATION mbi;
++    if (!VirtualQuery((LPCVOID)addr, &mbi, sizeof mbi)) {
++        fprintf(stderr, "load_core_bytes: VirtualQuery failed lasterror=%lu\n",
++                (unsigned long)GetLastError());
++    } else if (mbi.State == MEM_FREE) {
++        fprintf(stderr, "load_core_bytes: VirtualQuery addr=%p state=0x%lx (MEM_FREE)\n",
++                (void*)addr, (unsigned long)mbi.State);
++    } else if (mbi.State == MEM_RESERVE) {
++        fprintf(stderr, "load_core_bytes: VirtualQuery addr=%p base=%p allocbase=%p regionsize=%llu state=0x%lx (MEM_RESERVE) allocprotect=0x%lx type=0x%lx\n",
++                (void*)addr, mbi.BaseAddress, mbi.AllocationBase,
++                (unsigned long long)mbi.RegionSize, (unsigned long)mbi.State,
++                (unsigned long)mbi.AllocationProtect, (unsigned long)mbi.Type);
++    } else {
++        fprintf(stderr, "load_core_bytes: VirtualQuery addr=%p base=%p allocbase=%p regionsize=%llu state=0x%lx protect=0x%lx allocprotect=0x%lx type=0x%lx\n",
++                (void*)addr, mbi.BaseAddress, mbi.AllocationBase,
++                (unsigned long long)mbi.RegionSize, (unsigned long)mbi.State,
++                (unsigned long)mbi.Protect, (unsigned long)mbi.AllocationProtect,
++                (unsigned long)mbi.Type);
++    }
++}
++
+ void* load_core_bytes(int fd, os_vm_offset_t offset, os_vm_address_t addr, os_vm_size_t len,
+                       int space_id)
+ {
+@@ -704,14 +742,18 @@
+         os_commit_memory(addr, len);
+     } else {
+         addr = VirtualAlloc(NULL, len, MEM_COMMIT, PAGE_EXECUTE_READWRITE);
+-        gc_assert(addr);
++        if (!addr)
++            lose("load_core_bytes: VirtualAlloc(NULL, MEM_COMMIT) failed: len=%llu lasterror=%lu",
++                 (unsigned long long)len, (unsigned long)GetLastError());
+     }
+ #ifdef LISP_FEATURE_64_BIT
+     os_vm_offset_t res = _lseeki64(fd, offset, SEEK_SET);
+ #else
+     os_vm_offset_t res = lseek(fd, offset, SEEK_SET);
+ #endif
+-    gc_assert(res == offset);
++    if (res != offset)
++        lose("load_core_bytes: seek failed: fd=%d offset=%llu result=%lld errno=%d",
++             fd, (unsigned long long)offset, (long long)res, errno);
+     int count;
+ 
+     os_vm_address_t original_addr = addr;
+@@ -719,16 +761,36 @@
+     while (len) {
+         unsigned to_read = len > INT_MAX ? INT_MAX : len;
+         count = read(fd, addr, to_read);
+-        if (count == -1) {
+-            perror("read() failed"); fflush(stderr);
++        if (count < 0) {
++            int saved_errno = errno;
++            DWORD saved_winerr = GetLastError();
++            fprintf(stderr, "load_core_bytes: read() failed: errno=%d (%s) lasterror(maybe stale)=%lu fd=%d addr=%p to_read=%u len=%llu\n",
++                    saved_errno, strerror(saved_errno), (unsigned long)saved_winerr, fd, (void*)addr,
++                    to_read, (unsigned long long)len);
++            load_core_bytes_query((os_vm_address_t)addr);
++            load_core_bytes_query((os_vm_address_t)((char*)addr + to_read - 1));
++            fflush(stderr);
++            exit(1);
++        }
++        if (count == 0) {
++            fprintf(stderr, "load_core_bytes: premature EOF: fd=%d addr=%p to_read=%u remaining=%llu\n",
++                    fd, (void*)addr, to_read, (unsigned long long)len);
++            fflush(stderr);
++            lose("load_core_bytes: premature EOF while reading core");
+         }
++        // A short read (0 < count < to_read) is not an error: keep reading.
++        // The fd position already tracks the amount read, so no separate
++        // signed offset accumulation is kept here.
+         addr += count;
+         len -= count;
+-        gc_assert(count == (int) to_read);
+     }
+     DWORD old;
+     int is_readonly_space = space_id == READ_ONLY_CORE_SPACE_ID;
+-    if (is_readonly_space) VirtualProtect(original_addr, original_len, PAGE_READONLY, &old);
++    if (is_readonly_space &&
++        !VirtualProtect(original_addr, original_len, PAGE_READONLY, &old))
++        lose("load_core_bytes: VirtualProtect(PAGE_READONLY) failed: addr=%p len=%llu lasterror=%lu",
++             (void*)original_addr, (unsigned long long)original_len,
++             (unsigned long)GetLastError());
+ 
+     return original_addr;
+ }
+@@ -749,12 +811,23 @@
+ {
+     DWORD old_prot;
+     DWORD new_prot = os_protect_modes[prot];
+-    gc_assert(VirtualProtect(address, length, new_prot, &old_prot)||
+-              (VirtualAlloc(address, length, MEM_COMMIT, new_prot) &&
+-               VirtualProtect(address, length, new_prot, &old_prot)));
+-    odxprint(misc,"Protecting %p + %p vmaccess %d "
+-             "newprot %08x oldprot %08x",
+-             address,length,prot,new_prot,old_prot);
++    const char* failed_call = "VirtualProtect";
++    BOOL ok = VirtualProtect(address, length, new_prot, &old_prot);
++    if (!ok) {
++        // Not yet committed: commit it with the new protection and retry.
++        if (!VirtualAlloc(address, length, MEM_COMMIT, new_prot))
++            failed_call = "VirtualAlloc";
++        else
++            ok = VirtualProtect(address, length, new_prot, &old_prot);
++    }
++    if (!ok)
++        lose("os_protect: %s failed: addr=%p len=%llu prot=%d lasterror=%lu",
++             failed_call, (void*)address, (unsigned long long)length, (int)prot,
++             (unsigned long)GetLastError());
++    odxprint(misc,"Protecting %p + %llu vmaccess %d "
++             "newprot %08lx oldprot %08lx",
++             (void*)address,(unsigned long long)length,(int)prot,
++             (unsigned long)new_prot,(unsigned long)old_prot);
+ }
+ 
+ /* A tiny bit of interrupt.c state we want our paws on. */
