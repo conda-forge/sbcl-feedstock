@@ -1,7 +1,7 @@
 schema_version: 1
 
 context:
-  build_number: 1
+  build_number: 2
   name: sbcl
   version: "2.7.0"
   sh: ${{ ".sh" if unix else ".bat" }}
@@ -30,19 +30,11 @@ source:
           - patches/win/0001-rewrite-long-xargs.patch
           - patches/win/0002-add-link-zstd.patch
           - patches/win/0003-add-build-dll.patch
-          - patches/win/0004-improve-sbcl_home-test.patch
           - patches/win/0005-arm64-win32-cc-and-zstd.patch
-  # win-arm64 bootstrap: upstream binary MSI (sha256 is for 2.7.0, update on version bumps).
-  # Replace with the conda sbcl build dep once a win-arm64 conda package exists.
-  - if: not unix and arm64
-    then:
-      url: https://downloads.sourceforge.net/project/sbcl/sbcl/${{ version }}/sbcl-${{ version }}-arm64-windows-binary.msi
-      sha256: 29dc952ee0f3c17318f6a540cdef532425af3960c2991a9b792dc5672f5f6b7c
-      file_name: sbcl-bootstrap.msi
-      target_directory: sbcl-bootstrap
 
 build:
   number: ${{ build_number }}
+  script: build.sh
 
 requirements:
   build:
@@ -53,10 +45,12 @@ requirements:
         - ${{ compiler('m2w64_c') }}
     - if: not unix
       then:
+        - m2-bash
         - m2-coreutils
         - m2-findutils
         - m2-gawk
         - m2-grep
+        - m2-sed
     - ${{ stdlib('c') }}
     - make
     - if: not unix and arm64
@@ -65,14 +59,14 @@ requirements:
     - if: riscv64 or ppc64le
       then:
         - qemu-execve-${{ target_platform | replace("linux-", "") }}
-    - if: not (not unix and arm64)
-      then:
-        - sbcl
+    - sbcl
   host:
     # zstd not yet available
     - if: not (osx and arm64) and not riscv64
       then:
         - zstd
+  run_exports:
+    - ${{ pin_subpackage("sbcl", upper_bound="x.x.x") }}
 
 tests:
   - package_contents:
