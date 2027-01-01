@@ -1,7 +1,7 @@
 schema_version: 1
 
 context:
-  build_number: 2
+  build_number: 3
   name: sbcl
   version: "2.7.0"
   sh: ${{ ".sh" if unix else ".bat" }}
@@ -66,7 +66,8 @@ requirements:
       then:
         - zstd
   run_exports:
-    - ${{ pin_subpackage("sbcl", upper_bound="x.x.x") }}
+    # saved cores and fasls only load with the exact runtime build
+    - ${{ pin_subpackage("sbcl", exact=True) }}
 
 tests:
   - package_contents:
@@ -127,6 +128,26 @@ tests:
       - sbcl --noinform --non-interactive --no-userinit --load tests/sbclrc-d-write-probe.lisp
       - sbcl --noinform --non-interactive --no-userinit --load tests/sbclrc-d-check-probe.lisp
 
+  - files:
+      recipe:
+        - tests/save-core-probe.lisp
+        - tests/save-core-write.lisp
+        - tests/save-exe-write.lisp
+    script:
+      - sbcl --noinform --non-interactive --no-userinit --load tests/save-core-write.lisp
+      - sbcl --noinform --core probe.core --non-interactive --no-userinit --eval "(probe-check)"
+      - sbcl --noinform --non-interactive --no-userinit --load tests/save-exe-write.lisp
+      - if: unix
+        then: "\"$PREFIX/bin/probe-exe\""
+        else: "\"%PREFIX%\\bin\\probe-exe.exe\""
+      - if: linux and not (target_platform == "linux-ppc64le" or target_platform == "linux-riscv64")
+        then:
+          - zstd_lib=$(ldd "$PREFIX/bin/probe-exe" | awk '$1 == "libzstd.so.1" {print $3; exit}')
+          - test -n "$zstd_lib"
+          - test "$(dirname "$(readlink -f "$zstd_lib")")" = "$(readlink -f "$PREFIX/lib")"
+      - if: osx and x86_64
+        then: otool -L "$PREFIX/bin/probe-exe" | grep -F "@rpath/libzstd"
+
 about:
   homepage: http://www.sbcl.org
   license: BSD-2-Clause AND MIT
@@ -137,6 +158,12 @@ about:
     compiler and runtime system for ANSI Common Lisp, it provides an interactive
     environment including a debugger, a statistical profiler, a code coverage tool,
     and many other extensions.
+
+    On Linux and macOS builds linked against zstd, executables saved with
+    save-lisp-and-die :executable t locate libzstd through the runtime's relative
+    library path, which resolves to the environment's lib directory when the
+    executable is placed in the environment's bin directory. Elsewhere, add
+    $CONDA_PREFIX/lib to LD_LIBRARY_PATH (Linux) or DYLD_FALLBACK_LIBRARY_PATH (macOS).
   documentation: http://www.sbcl.org/manual/index.html
   license_file:
     - COPYING
